@@ -1,0 +1,11 @@
+flask==3.0.0
+flask-cors==4.0.0
+flask-sock==0.7.0
+simple-websocket==1.0.0
+openai-whisper==20231117
+numpy>=1.26.0
+torch>=2.2.0
+torchaudio>=2.2.0
+pydub==0.25.1
+python-dotenv==1.0.0
+setuptools>=68.0.0

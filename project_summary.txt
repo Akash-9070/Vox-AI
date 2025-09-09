@@ -1,0 +1,1705 @@
+
+Directory: .
+------------
+File: .gitignore
+
+(Note: Content of .gitignore not included.)
+
+Directory: backend
+------------------
+File: backend\app.py
+
+--- Content of backend\app.py ---
+
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
+from flask_sock import Sock
+import os
+import json
+from datetime import datetime
+import whisper
+import tempfile
+from pydub import AudioSegment
+import queue
+
+app = Flask(__name__)
+CORS(app)
+sock = Sock(app)
+
+# Configure upload folder
+UPLOAD_FOLDER = 'uploads'
+if not os.path.exists(UPLOAD_FOLDER):
+    os.makedirs(UPLOAD_FOLDER)
+
+# Initialize Whisper model (use 'tiny' for faster real-time processing)
+WHISPER_MODEL = whisper.load_model("tiny")
+
+# Queue for managing transcription tasks
+transcription_queue = queue.Queue()
+
+# User data storage
+USERS_FILE = os.path.join(UPLOAD_FOLDER, 'users.json')
+
+# Load users from file
+def load_users():
+    if os.path.exists(USERS_FILE):
+        with open(USERS_FILE, 'r') as f:
+            return json.load(f)
+    return []
+
+# Save users to file
+def save_users(users):
+    with open(USERS_FILE, 'w') as f:
+        json.dump(users, f)
+
+# Register endpoint
+@app.route('/register', methods=['POST'])
+def register():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
+
+    users = load_users()
+    if any(user['email'] == email for user in users):
+        return jsonify({"error": "User already exists"}), 400
+
+    new_user = {
+        "id": len(users) + 1,
+        "email": email,
+        "password": password,  # In a real app, hash the password!
+        "date": datetime.now().isoformat()
+    }
+    users.append(new_user)
+    save_users(users)
+
+    return jsonify({"message": "User registered successfully", "user": new_user})
+
+@app.route('/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
+
+    users = load_users()
+    user = next((user for user in users if user['email'] == email and user['password'] == password), None)
+
+    if not user:
+        return jsonify({"error": "Invalid email or password"}), 401
+
+    # Return user data without the password for security
+    user_data = {
+        "id": user["id"],
+        "email": user["email"],
+        "date": user["date"]
+    }
+
+    return jsonify({"message": "Login successful", "user": user_data})
+
+# Process audio chunks for real-time transcription
+def process_audio_chunk(audio_data):
+    try:
+        # Create a temporary file to store the WebM audio
+        with tempfile.NamedTemporaryFile(suffix='.webm', delete=False) as temp_webm:
+            temp_webm.write(audio_data)
+            temp_webm_path = temp_webm.name
+
+        # Convert WebM to WAV using pydub
+        audio = AudioSegment.from_file(temp_webm_path)
+        
+        # Export as WAV
+        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_wav:
+            audio.export(temp_wav.name, format='wav')
+            
+            # Load the audio file using whisper
+            result = WHISPER_MODEL.transcribe(temp_wav.name)
+            
+            # Clean up temporary files
+            os.unlink(temp_webm_path)
+            os.unlink(temp_wav.name)
+            
+            return result["text"]
+    except Exception as e:
+        print(f"Error processing audio chunk: {str(e)}")
+        return ""
+
+# WebSocket endpoint for real-time transcription
+@sock.route('/transcribe')
+def transcribe(ws):
+    print("New WebSocket connection established")
+    
+    while True:
+        try:
+            # Receive audio data from WebSocket
+            audio_data = ws.receive()
+            
+            # Process the audio data
+            transcript = process_audio_chunk(audio_data)
+            
+            # Send back the transcription if there's any text
+            if transcript.strip():
+                ws.send(json.dumps({
+                    "text": transcript
+                }))
+                
+        except Exception as e:
+            print(f"WebSocket error: {str(e)}")
+            break
+
+# Upload endpoint for video files
+@app.route('/upload', methods=['POST'])
+def upload_file():
+    if 'file' not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({"error": "No selected file"}), 400
+
+    try:
+        # Generate session ID
+        session_id = len(os.listdir(UPLOAD_FOLDER)) // 2 + 1
+        video_filename = f"session_{session_id}.webm"
+        json_filename = f"session_{session_id}.json"
+
+        # Save video file
+        video_path = os.path.join(UPLOAD_FOLDER, video_filename)
+        file.save(video_path)
+
+        # Transcribe the full video
+        result = WHISPER_MODEL.transcribe(video_path)
+        transcript = result["text"]
+
+        # Save transcript and metadata
+        transcript_data = {
+            "id": session_id,
+            "title": f"Session {session_id}",
+            "date": datetime.now().isoformat(),
+            "transcript": transcript,
+            "videoFilename": video_filename
+        }
+        
+        json_path = os.path.join(UPLOAD_FOLDER, json_filename)
+        with open(json_path, 'w') as f:
+            json.dump(transcript_data, f)
+
+        return jsonify({
+            "message": "File uploaded and transcribed successfully",
+            "sessionId": session_id,
+            "transcript": transcript
+        })
+
+    except Exception as e:
+        return jsonify({"error": f"Processing failed: {str(e)}"}), 500
+
+# Fetch all sessions
+@app.route('/sessions', methods=['GET'])
+def get_sessions():
+    try:
+        sessions = []
+        for filename in os.listdir(UPLOAD_FOLDER):
+            if filename.endswith('.json'):
+                with open(os.path.join(UPLOAD_FOLDER, filename), 'r') as f:
+                    session_data = json.load(f)
+                    sessions.append(session_data)
+        return jsonify(sorted(sessions, key=lambda x: x['date'], reverse=True))
+    except Exception as e:
+        return jsonify({"error": f"Failed to fetch sessions: {str(e)}"}), 500
+
+# Serve uploaded files
+@app.route('/uploads/<filename>', methods=['GET'])
+def serve_file(filename):
+    return send_from_directory(UPLOAD_FOLDER, filename)
+
+# Fetch a specific session by ID
+@app.route('/session/<int:session_id>', methods=['GET'])
+def get_session(session_id):
+    try:
+        json_filename = f"session_{session_id}.json"
+        json_path = os.path.join(UPLOAD_FOLDER, json_filename)
+        
+        if not os.path.exists(json_path):
+            return jsonify({"error": "Session not found"}), 404
+
+        with open(json_path, 'r') as f:
+            session_data = json.load(f)
+        return jsonify(session_data)
+    except Exception as e:
+        return jsonify({"error": f"Failed to fetch session: {str(e)}"}), 500
+
+if __name__ == '__main__':
+    app.run(debug=True)
+
+--- End of backend\app.py ---
+File: backend\requirements.txt
+
+(Note: Content of backend\requirements.txt not included.)
+
+Directory: backend\uploads
+--------------------------
+File: backend\uploads\session_1.json
+
+(Note: Content of backend\uploads\session_1.json not included.)
+File: backend\uploads\session_1.webm
+
+(Note: Content of backend\uploads\session_1.webm not included.)
+File: backend\uploads\session_2.json
+
+(Note: Content of backend\uploads\session_2.json not included.)
+File: backend\uploads\session_2.webm
+
+(Note: Content of backend\uploads\session_2.webm not included.)
+File: backend\uploads\session_3.json
+
+(Note: Content of backend\uploads\session_3.json not included.)
+File: backend\uploads\session_3.webm
+
+(Note: Content of backend\uploads\session_3.webm not included.)
+File: backend\uploads\users.json
+
+(Note: Content of backend\uploads\users.json not included.)
+
+Directory: frontend
+-------------------
+File: frontend\package.json
+
+(Note: Content of frontend\package.json not included.)
+
+Directory: frontend\public
+--------------------------
+File: frontend\public\favicon.ico
+
+(Note: Content of frontend\public\favicon.ico not included.)
+File: frontend\public\index.html
+
+--- Content of frontend\public\index.html ---
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="icon" href="%PUBLIC_URL%/favicon.ico" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#000000" />
+    <meta
+      name="description"
+      content="Web site created using create-react-app"
+    />
+    <link rel="apple-touch-icon" href="%PUBLIC_URL%/logo192.png" />
+    <link rel="manifest" href="%PUBLIC_URL%/manifest.json" />
+    <title>Vox AI - Enhance Speaking Skills </title> <!-- Change this text -->
+  </head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+  </body>
+</html>
+
+--- End of frontend\public\index.html ---
+File: frontend\public\logo.png
+
+(Note: Content of frontend\public\logo.png not included.)
+File: frontend\public\manifest.json
+
+(Note: Content of frontend\public\manifest.json not included.)
+File: frontend\public\robots.txt
+
+(Note: Content of frontend\public\robots.txt not included.)
+
+Directory: frontend\src
+-----------------------
+File: frontend\src\App.css
+
+--- Content of frontend\src\App.css ---
+
+/* App.css */
+body {
+  font-family: Arial, sans-serif;
+  margin: 0;
+  padding: 0;
+  text-align: center;
+}
+
+/* Update these styles in your App.css */
+.navbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 1rem 2rem;
+  background-color: #5dbbf5;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  position: sticky;
+  top: 0;
+  z-index: 1000;
+}
+
+.nav-brand {
+  display: flex;
+  align-items: center;
+}
+
+.nav-logo {
+  height: 40px;
+  margin-right: 20px;
+}
+
+.nav-group {
+  display: flex;
+  align-items: center;
+  gap: 2rem;
+}
+
+.nav-links {
+  display: flex;
+  gap: 2rem;
+  align-items: center;
+}
+
+.nav-link {
+  text-decoration: none;
+  color: #333;
+  font-weight: 500;
+  padding: 0.5rem 1rem;
+  border-radius: 4px;
+  transition: all 0.3s ease;
+}
+
+.nav-link:hover {
+  background-color: #f5f5f5;
+  color: #000;
+}
+
+.profile-button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0.5rem;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #333;
+  transition: background-color 0.3s;
+  margin-left: 1rem;
+}
+
+.profile-button:hover {
+  background-color: #a4fcc2;
+}
+
+/* Global Button Styles */
+button {
+  background-color: #87CEEB;
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  font-size: 16px;
+  cursor: pointer;
+  border-radius: 5px;
+  transition: background-color 0.3s ease;
+}
+
+button:hover {
+  background-color: #005f73;
+}
+
+
+
+/* Base styles */
+:root {
+  --primary-blue: #3182ce;
+  --primary-hover: #2b6cb0;
+  --error-red: #e53e3e;
+  --success-green: #38a169;
+}
+
+/* Auth Container Styles */
+.min-h-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1rem;
+}
+
+.auth-gradient {
+  background: linear-gradient(135deg, #e9f0ff 0%, #f6f0ff 100%);
+}
+
+/* Card Styles */
+.auth-card {
+  max-width: 28rem;
+  width: 100%;
+  background: white;
+  border-radius: 1rem;
+  padding: 2rem;
+  box-shadow: 0 10px 25px -3px rgba(0, 0, 0, 0.08),
+              0 4px 12px -2px rgba(0, 0, 0, 0.05);
+}
+
+/* Typography */
+.auth-title {
+  font-size: 2rem;
+  font-weight: 700;
+  color: #1a202c;
+  text-align: center;
+  margin-bottom: 0.75rem;
+}
+
+.auth-subtitle {
+  font-size: 1rem;
+  color: #4a5568;
+  text-align: center;
+  margin-bottom: 2rem;
+}
+
+/* Form Elements */
+.form-group {
+  margin-bottom: 1.5rem;
+}
+
+.form-label {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: #374151;
+  margin-bottom: 0.5rem;
+}
+
+.form-input {
+  width: 100%;
+  padding: 0.75rem 1rem;
+  border: 1px solid #e5e7eb;
+  border-radius: 0.5rem;
+  background-color: white;
+  transition: all 0.2s ease;
+}
+
+.form-input:focus {
+  outline: none;
+  border-color: var(--primary-blue);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35);
+}
+
+/* Password Input Container */
+.password-input-container {
+  position: relative;
+}
+
+.password-toggle-button {
+  position: absolute;
+  right: 1rem;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  color: #6b7280;
+  cursor: pointer;
+  padding: 0.25rem;
+}
+
+/* Password Strength Bar */
+.password-strength-container {
+  margin-top: 0.5rem;
+}
+
+.password-strength-bar {
+  height: 4px;
+  border-radius: 2px;
+  background-color: #e5e7eb;
+  overflow: hidden;
+}
+
+.password-strength-fill {
+  height: 100%;
+  transition: all 0.3s ease;
+}
+
+.strength-weak { background-color: #ef4444; width: 25%; }
+.strength-fair { background-color: #f59e0b; width: 50%; }
+.strength-good { background-color: #3b82f6; width: 75%; }
+.strength-strong { background-color: #10b981; width: 100%; }
+
+/* Button Styles */
+.auth-button {
+  width: 100%;
+  padding: 0.75rem 1rem;
+  background-color: var(--primary-blue);
+  color: white;
+  border: none;
+  border-radius: 0.5rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.auth-button:hover {
+  background-color: var(--primary-hover);
+  transform: translateY(-1px);
+}
+
+.auth-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* Loading Spinner */
+.spinner {
+  border: 2px solid white;
+  border-top-color: transparent;
+  border-radius: 50%;
+  width: 1.25rem;
+  height: 1.25rem;
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Error and Success Messages */
+.auth-message {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.error-message {
+  background-color: #fee2e2;
+  color: var(--error-red);
+}
+
+.success-message {
+  background-color: #dcfce7;
+  color: var(--success-green);
+}
+
+/* Link Styles */
+.auth-link {
+  color: var(--primary-blue);
+  text-decoration: none;
+  font-weight: 500;
+  transition: color 0.2s ease;
+}
+
+.auth-link:hover {
+  color: var(--primary-hover);
+}
+
+/* for home page */
+.home {
+  text-align: center;
+  padding: 2rem;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+h1 {
+  font-size: 2.5rem;
+  margin-bottom: 1.5rem;
+  color: #2caadc;
+}
+
+.typewriter-container {
+  font-size: 1.2rem;
+  line-height: 1.6;
+  max-width: 600px;
+  margin: 0 auto;
+  padding: 1rem;
+  background-color: #f8f9fa;
+  border-radius: 8px;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+}
+
+.typewriter-container p {
+  margin: 0;
+  min-height: 3rem;
+}
+
+
+/* Updated Practice Page Styles */
+.practice-container {
+  padding: 2rem;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+.practice-title {
+  margin-bottom: 2rem;
+  color: #333;
+}
+
+.practice-content {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2rem;
+  min-height: 600px;
+}
+
+.video-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.video-preview {
+  width: 100%;
+  aspect-ratio: 16/9;
+  border: 2px solid #7cd0f4;
+  border-radius: 10px;
+  background-color: #9a9a9b;
+}
+
+.button-group {
+  display: flex;
+  gap: 1rem;
+  justify-content: center;
+  margin-top: 1rem;
+}
+
+.transcript-section {
+  background-color: #f8f9fa;
+  border: 1px solid #ddd;
+  border-radius: 10px;
+  padding: 1.5rem;
+}
+
+.transcript-content {
+  height: calc(100% - 3rem);
+  overflow-y: auto;
+  padding: 1rem;
+  background-color: white;
+  border-radius: 8px;
+  border: 1px solid #eee;
+  text-align: left;
+  line-height: 1.6;
+}
+
+/* Progress Page Styles */
+.progress {
+  padding: 2rem;
+  background-color: #f8f9fa;
+  min-height: 100vh;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 2rem;
+}
+
+.header h1 {
+  font-size: 2rem;
+  color: #333;
+}
+
+.back-button {
+  background-color: #2caadc;
+  color: white;
+  padding: 0.5rem 1rem;
+  border-radius: 5px;
+  transition: background-color 0.3s ease;
+}
+
+.back-button:hover {
+  background-color: #1e87b0;
+}
+
+.content {
+  display: flex;
+  gap: 2rem;
+}
+
+.sessions-list {
+  flex: 1;
+  max-width: 300px;
+}
+
+.session-card {
+  background-color: white;
+  padding: 1rem;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  margin-bottom: 1rem;
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.session-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+}
+
+.session-card.selected {
+  border: 2px solid #2caadc;
+}
+
+.session-header h3 {
+  font-size: 1.2rem;
+  color: #333;
+  margin-bottom: 0.5rem;
+}
+
+.session-date {
+  font-size: 0.9rem;
+  color: #666;
+}
+
+.session-details {
+  flex: 2;
+  background-color: white;
+  padding: 2rem;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.video-container {
+  margin-bottom: 2rem;
+}
+
+.video-container video {
+  max-width: 600px;
+  width: 100%;
+  border-radius: 8px;
+}
+
+.insights-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1.5rem;
+  margin-bottom: 2rem;
+}
+
+.insight-card {
+  background-color: #f8f9fa;
+  padding: 1.5rem;
+  border-radius: 8px;
+  text-align: center;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.insight-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+}
+
+.insight-card h3 {
+  font-size: 1.1rem;
+  color: #333;
+  margin-bottom: 1rem;
+}
+
+.insight-score {
+  font-size: 1.5rem;
+  font-weight: bold;
+  color: #2caadc;
+  margin-bottom: 1rem;
+}
+
+.insight-card p {
+  font-size: 0.9rem;
+  color: #666;
+}
+
+.transcript-container {
+  background-color: #f8f9fa;
+  padding: 1.5rem;
+  border-radius: 8px;
+}
+
+.transcript-container h3 {
+  font-size: 1.2rem;
+  color: #333;
+  margin-bottom: 1rem;
+}
+
+.transcript-container p {
+  font-size: 1rem;
+  color: #333;
+  line-height: 1.6;
+}
+/* Responsive Design */
+@media (max-width: 768px) {
+  .practice-content {
+    grid-template-columns: 1fr;
+  }
+
+  .insights-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .insights-grid {
+    grid-template-columns: 1fr;
+  }
+  
+  .button-group {
+    flex-direction: column;
+  }
+}
+
+--- End of frontend\src\App.css ---
+File: frontend\src\App.js
+
+--- Content of frontend\src\App.js ---
+
+import React, { useState } from 'react';
+import { BrowserRouter as Router, Route, Routes, Link } from 'react-router-dom';
+import { User } from 'lucide-react';
+import Home from './components/Home';
+import Practice from './components/Practice';
+import Progress from './components/Progress';
+import SessionDetails from './components/SessionDetails';
+import { Login, SignUp } from './components/AuthComponents';
+import './App.css';
+
+const ProfileButton = () => {
+  return (
+    <button className="profile-button">
+      <User className="h-5 w-5" />
+    </button>
+  );
+};
+
+const Layout = ({ children, showNav }) => {
+  return (
+    <div className="app-container">
+      {showNav && (
+        <nav className="navbar">
+          <div className="nav-brand">
+            <img src="/logo.png" alt="Logo" className="nav-logo" />
+          </div>
+          <div className="nav-group">
+            <div className="nav-links">
+              <Link to="/" className="nav-link">Home</Link>
+              <Link to="/practice" className="nav-link">Practice</Link>
+              <Link to="/progress" className="nav-link">Progress</Link>
+            </div>
+            <ProfileButton />
+          </div>
+        </nav>
+      )}
+      <main className={showNav ? "main-content" : ""}>
+        {children}
+      </main>
+    </div>
+  );
+};
+
+const App = () => {
+  return (
+    <Router>
+      <Routes>
+        <Route path="/login" element={
+          <Layout showNav={false}>
+            <Login />
+          </Layout>
+        } />
+        <Route path="/signup" element={
+          <Layout showNav={false}>
+            <SignUp />
+          </Layout>
+        } />
+        <Route path="/" element={
+          <Layout showNav={true}>
+            <Home />
+          </Layout>
+        } />
+        <Route path="/practice" element={
+          <Layout showNav={true}>
+            <Practice />
+          </Layout>
+        } />
+        <Route path="/progress" element={
+          <Layout showNav={true}>
+            <Progress />
+          </Layout>
+        } />
+        <Route path="/session/:sessionId" element={
+          <Layout showNav={true}>
+            <SessionDetails />
+          </Layout>
+        } />
+      </Routes>
+    </Router>
+  );
+};
+
+export default App;
+
+--- End of frontend\src\App.js ---
+File: frontend\src\index.js
+
+--- Content of frontend\src\index.js ---
+
+// frontend/src/index.js
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './App.css';
+
+// Create a root element for React to render into
+const root = ReactDOM.createRoot(document.getElementById('root'));
+
+// Render the App component inside the root element
+root.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+--- End of frontend\src\index.js ---
+
+Directory: frontend\src\components
+----------------------------------
+File: frontend\src\components\AuthComponents.js
+
+--- Content of frontend\src\components\AuthComponents.js ---
+
+import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Eye, EyeOff, AlertCircle } from 'lucide-react';
+
+const PasswordStrengthIndicator = ({ password }) => {
+  const getStrength = () => {
+    let score = 0;
+    if (password.length >= 8) score++;
+    if (/[A-Z]/.test(password)) score++;
+    if (/[0-9]/.test(password)) score++;
+    if (/[^A-Za-z0-9]/.test(password)) score++;
+    return score;
+  };
+
+  const getStrengthClass = () => {
+    const strength = getStrength();
+    if (strength <= 1) return 'strength-weak';
+    if (strength === 2) return 'strength-fair';
+    if (strength === 3) return 'strength-good';
+    if (strength === 4) return 'strength-strong';
+    return '';
+  };
+
+  return (
+    <div className="password-strength-container">
+      <div className="password-strength-bar">
+        <div className={`password-strength-fill ${getStrengthClass()}`} />
+      </div>
+    </div>
+  );
+};
+
+const AuthForm = ({ type = 'login' }) => {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setLoading(true);
+
+    try {
+      const endpoint = type === 'login' ? '/login' : '/register';
+      const response = await fetch(`http://localhost:5000${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email, password }),
+      });
+
+      const data = await response.json();
+
+      if (response.ok) {
+        setSuccess(type === 'login' ? 'Login successful!' : 'Account created successfully!');
+        localStorage.setItem('user', JSON.stringify(data.user));
+        setTimeout(() => navigate('/home'), 1000);
+      } else {
+        setError(data.error || 'An error occurred');
+      }
+    } catch (err) {
+      setError('Network error. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen auth-gradient">
+      <div className="auth-card slide-up">
+        <div className="auth-header">
+          <h2 className="auth-title">
+            {type === 'login' ? 'Welcome back' : 'Create account'}
+          </h2>
+          <p className="auth-subtitle">
+            {type === 'login' 
+              ? 'Sign in to continue your journey with VoxAI'
+              : 'Start your journey to better speaking skills'}
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmit}>
+          <div className="form-group">
+            <label htmlFor="email" className="form-label">
+              Email address
+            </label>
+            <input
+              id="email"
+              type="email"
+              required
+              className="form-input"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+            />
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="password" className="form-label">
+              Password
+            </label>
+            <div className="password-input-container">
+              <input
+                id="password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                className="form-input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter your password"
+              />
+              <button
+                type="button"
+                className="password-toggle-button"
+                onClick={() => setShowPassword(!showPassword)}
+              >
+                {showPassword ? (
+                  <EyeOff className="h-5 w-5" />
+                ) : (
+                  <Eye className="h-5 w-5" />
+                )}
+              </button>
+            </div>
+            {type === 'signup' && <PasswordStrengthIndicator password={password} />}
+          </div>
+
+          {error && (
+            <div className="auth-message error-message">
+              <AlertCircle className="h-5 w-5" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {success && (
+            <div className="auth-message success-message">
+              <span>{success}</span>
+            </div>
+          )}
+
+          <button type="submit" disabled={loading} className="auth-button">
+            {loading ? (
+              <div className="spinner" />
+            ) : (
+              type === 'login' ? 'Sign in' : 'Create account'
+            )}
+          </button>
+
+          <div className="form-group text-center">
+            <span className="auth-subtitle">
+              {type === 'login' ? "Don't have an account? " : 'Already have an account? '}
+            </span>
+            <a
+              href={type === 'login' ? '/signup' : '/login'}
+              className="auth-link"
+            >
+              {type === 'login' ? 'Sign up' : 'Sign in'}
+            </a>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+export const Login = () => <AuthForm type="login" />;
+export const SignUp = () => <AuthForm type="signup" />;
+
+export default { Login, SignUp };
+
+--- End of frontend\src\components\AuthComponents.js ---
+File: frontend\src\components\Home.js
+
+--- Content of frontend\src\components\Home.js ---
+
+import React, { useState, useEffect } from 'react';
+import { Mic, Brain, Voicemail, Repeat, Bot, MessageSquare, Volume2, Headphones } from 'lucide-react';
+import { motion } from 'framer-motion';
+
+const TypewriterEffect = ({ text }) => {
+  const [displayText, setDisplayText] = useState('');
+
+  useEffect(() => {
+    let i = 0;
+    const typingInterval = setInterval(() => {
+      if (i < text.length) {
+        setDisplayText(prev => prev + text.charAt(i));
+        i++;
+      } else {
+        clearInterval(typingInterval);
+      }
+    }, 50);
+
+    return () => clearInterval(typingInterval);
+  }, [text]);
+
+  return (
+    <div className="typewriter-container">
+      <p>{displayText}</p>
+    </div>
+  );
+};
+
+const RotateIn = ({ children }) => {
+  return (
+    <motion.div
+      initial={{ rotateY: 90, opacity: 0 }}
+      animate={{ rotateY: 0, opacity: 1 }}
+      transition={{ duration: 0.8 }}
+    >
+      {children}
+    </motion.div>
+  );
+};
+
+const StaggeredIconsGrid = () => {
+  const container = {
+    hidden: { opacity: 0 },
+    show: {
+      opacity: 1,
+      transition: {
+        staggerChildren: 0.1
+      }
+    }
+  };
+
+  const item = {
+    hidden: { opacity: 0, scale: 0 },
+    show: { 
+      opacity: 1, 
+      scale: 1, 
+      transition: { 
+        type: 'spring', 
+        stiffness: 300, 
+        damping: 20 
+      } 
+    }
+  };
+
+  const icons = [
+    { Icon: Mic, color: '#FF0000', label: 'Speak' },
+    { Icon: Brain, color: '#800080', label: 'AI Analysis' },
+    { Icon: Voicemail, color: '#008000', label: 'Voice Recognition' },
+    { Icon: Repeat, color: '#0000FF', label: 'Practice' },
+    { Icon: Bot, color: '#FFA500', label: 'AI Assistant' },
+    { Icon: MessageSquare, color: '#4B0082', label: 'Conversation' },
+    { Icon: Volume2, color: '#FFC0CB', label: 'Pronunciation' },
+    { Icon: Headphones, color: '#008080', label: 'Listen' }
+  ];
+
+
+
+  return (
+    <motion.div
+      variants={container}
+      initial="hidden"
+      animate="show"
+      className="flex flex-col items-center space-y-8"
+    >
+      {icons.map(({ Icon, color, label }, index) => (
+        <motion.div
+          key={index}
+          variants={item}
+          className="flex flex-col items-center"
+        >
+          <div className="mb-2">
+            <Icon size={32} stroke={color} strokeWidth={2} />
+          </div>
+          <span className="text-base font-medium">{label}</span>
+        </motion.div>
+      ))}
+    </motion.div>
+  );
+};
+
+const Home = () => {
+  const paragraphText = 'This website is designed to help you improve your speaking skills by recording and analyzing your practice sessions.';
+
+  return (
+    <div className="home">
+      <RotateIn>
+        <h1>Welcome to Speaking Skills Enhancer</h1>
+      </RotateIn>
+
+      <TypewriterEffect text={paragraphText} />
+
+      <div className="mt-12">
+        <h2 className="text-2xl font-bold mb-8 text-black">
+          Enhance Your Speaking Skills with AI
+        </h2>
+        <StaggeredIconsGrid />
+      </div>
+    </div>
+  );
+};
+
+export default Home;
+
+--- End of frontend\src\components\Home.js ---
+File: frontend\src\components\Practice.js
+
+--- Content of frontend\src\components\Practice.js ---
+
+import React, { useRef, useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+
+const Practice = () => {
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const [recording, setRecording] = useState(false);
+  const [mediaRecorder, setMediaRecorder] = useState(null);
+  const [recordedChunks, setRecordedChunks] = useState([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [currentTranscript, setCurrentTranscript] = useState('');
+  const [websocket, setWebsocket] = useState(null);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError('Your browser does not support camera access');
+      return;
+    }
+  
+    return () => {
+      cleanupResources();
+    };
+  }, []);
+
+  const cleanupResources = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => {
+        track.stop();
+      });
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    if (websocket) {
+      websocket.close();
+    }
+  };
+
+  const startRecording = async () => {
+    try {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(track => track.stop());
+      }
+      
+      setCameraError('');
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: true
+      });
+      
+      streamRef.current = stream;
+      
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        try {
+          await videoRef.current.play();
+        } catch (playError) {
+          console.error('Error playing video:', playError);
+          throw playError;
+        }
+      }
+
+      // Initialize WebSocket connection
+      const ws = new WebSocket('ws://localhost:5000/transcribe');
+      setWebsocket(ws);
+
+      ws.onopen = () => {
+        console.log('WebSocket connection established');
+      };
+
+      ws.onmessage = (event) => {
+        const transcriptionResult = JSON.parse(event.data);
+        setCurrentTranscript(prev => prev + ' ' + transcriptionResult.text.trim());
+      };
+
+      ws.onerror = (error) => {
+        console.error('WebSocket error:', error);
+        setCameraError('Error with transcription service');
+      };
+
+      // Create and configure MediaRecorder
+      const recorder = new MediaRecorder(stream, {
+        mimeType: 'video/webm;codecs=vp8,opus'
+      });
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) {
+          setRecordedChunks((prev) => [...prev, e.data]);
+          
+          // Send audio data for transcription
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+          }
+        }
+      };
+
+      recorder.start(100); // Record in 100ms chunks
+      setRecording(true);
+      setMediaRecorder(recorder);
+      setCurrentTranscript(''); // Clear previous transcript
+      
+    } catch (error) {
+      console.error('Recording error:', error);
+      handleRecordingError(error);
+    }
+  };
+
+  const handleRecordingError = (error) => {
+    if (error.name === 'NotAllowedError') {
+      setCameraError('Camera access was denied. Please allow camera access and try again.');
+    } else if (error.name === 'NotFoundError') {
+      setCameraError('No camera found. Please connect a camera and try again.');
+    } else if (error.name === 'NotReadableError' || error.name === 'AbortError') {
+      cleanupResources();
+      setCameraError('Camera is in use by another application. Please close other apps and refresh the page.');
+    } else {
+      setCameraError(`Error accessing camera: ${error.message}`);
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+      cleanupResources();
+      setRecording(false);
+    }
+  };
+
+  const saveRecording = () => {
+    if (recordedChunks.length === 0) return;
+    
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'recording.webm';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const analyzeRecording = async () => {
+    if (recordedChunks.length === 0) return;
+    
+    setIsAnalyzing(true);
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+    const formData = new FormData();
+    formData.append('file', blob, 'recording.webm');
+
+    try {
+      const response = await fetch('http://localhost:5000/upload', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        throw new Error('Failed to upload recording');
+      }
+
+      const data = await response.json();
+      navigate('/progress');
+    } catch (error) {
+      console.error('Error analyzing recording:', error);
+      setCameraError('Failed to analyze recording. Please try again.');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  return (
+    <div className="practice-container">
+      <h1 className="practice-title">Practice Your Speaking Skills</h1>
+      
+      {cameraError && (
+        <div className="error-message" style={{ color: 'red', margin: '10px 0' }}>
+          {cameraError}
+        </div>
+      )}
+      
+      <div className="practice-content">
+        <div className="video-section">
+          <video 
+            ref={videoRef} 
+            autoPlay 
+            playsInline
+            muted 
+            className="video-preview"
+            style={{ transform: 'scaleX(-1)' }}
+          ></video>
+          <div className="button-group">
+            {!recording ? (
+              <button 
+                onClick={startRecording} 
+                className="start-button"
+                disabled={isAnalyzing}
+              >
+                Start Recording
+              </button>
+            ) : (
+              <button 
+                onClick={stopRecording} 
+                className="stop-button"
+              >
+                Stop Recording
+              </button>
+            )}
+
+            {recordedChunks.length > 0 && !recording && (
+              <>
+                <button 
+                  onClick={saveRecording} 
+                  className="save-button"
+                  disabled={isAnalyzing}
+                >
+                  Save Recording
+                </button>
+                <button 
+                  onClick={analyzeRecording} 
+                  disabled={isAnalyzing} 
+                  className="analyze-button"
+                >
+                  {isAnalyzing ? 'Analyzing...' : 'Analyze Recording'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="transcript-section">
+          <h2>Real-time Transcript</h2>
+          <div className="transcript-content">
+            {recording || currentTranscript ? (
+              currentTranscript || 'Listening...'
+            ) : (
+              'Start recording to see real-time transcription...'
+            )}
+          </div>
+        </div>
+      </div>
+
+      {isAnalyzing && (
+        <div className="loading-spinner">
+          <div className="spinner"></div>
+          <p>Analyzing recording...</p>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default Practice;
+
+--- End of frontend\src\components\Practice.js ---
+File: frontend\src\components\Progress.js
+
+--- Content of frontend\src\components\Progress.js ---
+
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+
+const Progress = () => {
+  const navigate = useNavigate();
+  const [sessions, setSessions] = useState([]);
+  const [selectedSession, setSelectedSession] = useState(null);
+
+  useEffect(() => {
+    const fetchSessions = async () => {
+      try {
+        const response = await fetch('http://localhost:5000/sessions');
+        if (!response.ok) {
+          throw new Error('Failed to fetch sessions');
+        }
+        const data = await response.json();
+        setSessions(data);
+      } catch (error) {
+        console.error('Error fetching sessions:', error);
+      }
+    };
+
+    fetchSessions();
+  }, []);
+
+  // Sample insights data (replace with actual data later)
+  const speechInsights = {
+    clarity: {
+      title: "Speech Clarity",
+      score: "85%",
+      description: "Clear pronunciation with good articulation"
+    },
+    pace: {
+      title: "Speaking Pace",
+      score: "72 WPM",
+      description: "Good pace, consider slight adjustments for emphasis"
+    },
+    fluency: {
+      title: "Fluency",
+      score: "90%",
+      description: "Excellent flow with minimal hesitations"
+    },
+    vocabulary: {
+      title: "Vocabulary Usage",
+      score: "Advanced",
+      description: "Diverse word choice with good context"
+    }
+  };
+
+  return (
+    <div className="progress">
+      <div className="header">
+        <h1>Your Practice Sessions</h1>
+        <button onClick={() => navigate('/practice')} className="back-button">
+          Back to Recorder
+        </button>
+      </div>
+
+      <div className="content">
+        <div className="sessions-list">
+          {sessions.length > 0 ? (
+            sessions.map((session) => (
+              <div
+                key={session.id}
+                className={`session-card ${selectedSession?.id === session.id ? 'selected' : ''}`}
+                onClick={() => setSelectedSession(session)}
+              >
+                <div className="session-header">
+                  <h3>{session.title}</h3>
+                  <span className="session-date">
+                    {new Date(session.date).toLocaleString('en-US', {
+                      year: 'numeric',
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              </div>
+            ))
+          ) : (
+            <p className="no-sessions">No practice sessions found.</p>
+          )}
+        </div>
+
+        {selectedSession && (
+          <div className="session-details">
+            <h2>{selectedSession.title}</h2>
+            <div className="video-container">
+              <video 
+                controls 
+                src={`http://localhost:5000/uploads/${selectedSession.videoFilename}`}
+                className="session-video"
+              />
+            </div>
+            
+            <div className="insights-grid">
+              {Object.entries(speechInsights).map(([key, insight]) => (
+                <div key={key} className="insight-card">
+                  <h3>{insight.title}</h3>
+                  <div className="insight-score">{insight.score}</div>
+                  <p>{insight.description}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="transcript-container">
+              <h3>Transcript</h3>
+              <p>{selectedSession.transcript}</p>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default Progress;
+
+--- End of frontend\src\components\Progress.js ---
+File: frontend\src\components\SessionDetails.js
+
+--- Content of frontend\src\components\SessionDetails.js ---
+
+import React, { useEffect, useState } from 'react';
+import { useParams } from 'react-router-dom';
+
+const SessionDetails = () => {
+  const { sessionId } = useParams();
+  const [session, setSession] = useState(null);
+
+  // Fetch session details
+  useEffect(() => {
+    const fetchSession = async () => {
+      try {
+        const response = await fetch(`http://localhost:5000/session/${sessionId}`);
+        const data = await response.json();
+        setSession(data);
+      } catch (error) {
+        console.error('Error fetching session details:', error);
+      }
+    };
+
+    fetchSession();
+  }, [sessionId]);
+
+  if (!session) {
+    return <div>Loading...</div>;
+  }
+
+  return (
+    <div className="session-details">
+      <h1>{session.title}</h1>
+      <div className="content">
+        <video controls src={`http://localhost:5000/${session.videoPath}`} className="video" />
+        <div className="transcript">
+          <h2>Transcript</h2>
+          <p>{session.transcript}</p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default SessionDetails;
+
+--- End of frontend\src\components\SessionDetails.js ---
